@@ -263,9 +263,9 @@ export default function App() {
 
   const buildNoticeText = (type, r) => {
     const memoPart = r.memo ? ` (${r.memo})` : '';
-    return `📌 [합주 ${type}] ${formatShortDate(r.date)} ${formatHour(
+    return `📌 [합주 ${type}]\n팀명 : ${r.teamName}${memoPart}\n${formatShortDate(r.date)} ${formatHour(
       r.startTime
-    )}~${formatHour(r.endTime)} / ${r.teamName}${memoPart}`;
+    )}~${formatHour(r.endTime)}`;
   };
 
   const handleSubmit = async (e) => {
