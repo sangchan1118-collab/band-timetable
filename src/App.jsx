@@ -12,6 +12,7 @@ import {
   Clock,
   Lock,
   AlertCircle,
+  Pencil,
 } from 'lucide-react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
@@ -23,6 +24,7 @@ import {
   getFirestore,
   collection,
   addDoc,
+  updateDoc,
   deleteDoc,
   doc,
   onSnapshot,
@@ -54,7 +56,9 @@ if (hasFirebase) {
 }
 
 const STORAGE_KEY = 'magenta_band_reservations_v1';
-const HOURS = Array.from({ length: 15 }, (_, i) => i + 9); // 09:00 ~ 23:00
+const HOURS = Array.from({ length: 15 }, (_, i) => i + 9); // 09:00 ~ 23:00 (그리드 눈금)
+const START_TIME_OPTIONS = Array.from({ length: 30 }, (_, i) => 9 + i * 0.5); // 09:00 ~ 23:30
+const END_TIME_OPTIONS = Array.from({ length: 30 }, (_, i) => 9.5 + i * 0.5); // 09:30 ~ 24:00
 const DAY_LABELS = ['월', '화', '수', '목', '금', '토', '일'];
 const COLOR_OPTIONS = [
   { name: '마젠타', bg: 'bg-pink-100', border: 'border-pink-400', text: 'text-pink-900', dot: 'bg-pink-500' },
@@ -87,7 +91,12 @@ const formatShortDate = (dateStr) => {
   return `${d.getMonth() + 1}/${d.getDate()}(${dayName})`;
 };
 
-const formatHour = (h) => `${String(h).padStart(2, '0')}:00`;
+// 16.5 -> "16:30", 16 -> "16:00"
+const formatHour = (h) => {
+  const hour = Math.floor(h);
+  const min = Math.round((h - hour) * 60);
+  return `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+};
 
 const getColorStyle = (colorName) =>
   COLOR_OPTIONS.find((c) => c.name === colorName) || COLOR_OPTIONS[0];
@@ -99,7 +108,9 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  // 추가/수정 모달 상태
   const [isAddOpen, setIsAddOpen] = useState(false);
+  const [editingId, setEditingId] = useState(null); // null이면 신규, 값이 있으면 수정 모드
   const [formDate, setFormDate] = useState(formatDateISO(new Date()));
   const [formStart, setFormStart] = useState(19);
   const [formEnd, setFormEnd] = useState(21);
@@ -109,9 +120,11 @@ export default function App() {
   const [formPin, setFormPin] = useState('');
   const [formError, setFormError] = useState('');
 
+  // 상세 보기 모달 및 PIN 인증 상태
   const [selectedRes, setSelectedRes] = useState(null);
-  const [deletePin, setDeletePin] = useState('');
-  const [deleteError, setDeleteError] = useState('');
+  const [inputPin, setInputPin] = useState('');
+  const [pinVerified, setPinVerified] = useState(false);
+  const [pinError, setPinError] = useState('');
 
   const [toastMsg, setToastMsg] = useState('');
   const [lastCreated, setLastCreated] = useState(null);
@@ -121,7 +134,6 @@ export default function App() {
     setTimeout(() => setToastMsg(''), 2500);
   };
 
-  // 데이터 로딩 (익명 로그인 완료 후 Firestore 구독 시작)
   useEffect(() => {
     if (hasFirebase && auth && db) {
       let unsubSnap = null;
@@ -228,13 +240,19 @@ export default function App() {
     setSelectedTeam('전체');
   };
 
-  const hasConflict = (date, start, end) => {
+  // excludeId: 수정 시 자기 자신은 중복 검사에서 제외
+  const hasConflict = (date, start, end, excludeId = null) => {
     return reservations.some(
-      (r) => r.date === date && start < r.endTime && end > r.startTime
+      (r) =>
+        r.id !== excludeId &&
+        r.date === date &&
+        start < r.endTime &&
+        end > r.startTime
     );
   };
 
   const openAddModal = (dateStr, startHour = 19) => {
+    setEditingId(null);
     setFormDate(dateStr || todayISO);
     setFormStart(startHour);
     setFormEnd(Math.min(startHour + 2, 24));
@@ -242,6 +260,20 @@ export default function App() {
     setFormMemo('');
     setFormColor('마젠타');
     setFormPin('');
+    setFormError('');
+    setIsAddOpen(true);
+  };
+
+  const openEditModal = (res) => {
+    setSelectedRes(null);
+    setEditingId(res.id);
+    setFormDate(res.date);
+    setFormStart(Number(res.startTime));
+    setFormEnd(Number(res.endTime));
+    setFormTeam(res.teamName);
+    setFormMemo(res.memo || '');
+    setFormColor(res.color || '마젠타');
+    setFormPin(res.pin);
     setFormError('');
     setIsAddOpen(true);
   };
@@ -285,12 +317,12 @@ export default function App() {
       setFormError('수정/취소용 PIN 번호는 숫자 4자리로 입력해 주세요.');
       return;
     }
-    if (hasConflict(formDate, formStart, formEnd)) {
+    if (hasConflict(formDate, formStart, formEnd, editingId)) {
       setFormError('이미 다른 팀의 합주가 예약된 시간대입니다.');
       return;
     }
 
-    const newItem = {
+    const payload = {
       date: formDate,
       startTime: Number(formStart),
       endTime: Number(formEnd),
@@ -298,31 +330,54 @@ export default function App() {
       memo: formMemo.trim(),
       color: formColor,
       pin: formPin,
-      createdAt: Date.now(),
     };
 
     try {
-      if (hasFirebase && db) {
-        const docRef = await addDoc(collection(db, 'reservations'), newItem);
-        setLastCreated({ id: docRef.id, ...newItem });
+      if (editingId) {
+        // 수정 모드
+        if (hasFirebase && db) {
+          await updateDoc(doc(db, 'reservations', editingId), payload);
+        } else {
+          saveLocal(
+            reservations.map((r) => (r.id === editingId ? { ...r, ...payload } : r))
+          );
+        }
+        setLastCreated({ id: editingId, ...payload });
+        setIsAddOpen(false);
+        setEditingId(null);
+        showToast('예약이 수정되었습니다!');
       } else {
-        const itemWithId = { id: `local_${Date.now()}`, ...newItem };
-        saveLocal([...reservations, itemWithId]);
-        setLastCreated(itemWithId);
+        // 신규 예약 모드
+        const newItem = { ...payload, createdAt: Date.now() };
+        if (hasFirebase && db) {
+          const docRef = await addDoc(collection(db, 'reservations'), newItem);
+          setLastCreated({ id: docRef.id, ...newItem });
+        } else {
+          const itemWithId = { id: `local_${Date.now()}`, ...newItem };
+          saveLocal([...reservations, itemWithId]);
+          setLastCreated(itemWithId);
+        }
+        setIsAddOpen(false);
+        showToast('예약이 완료되었습니다!');
       }
-      setIsAddOpen(false);
-      showToast('예약이 완료되었습니다!');
     } catch {
-      setFormError('예약 저장 중 오류가 발생했습니다.');
+      setFormError('저장 중 오류가 발생했습니다.');
+    }
+  };
+
+  const handleVerifyPin = (e) => {
+    if (e) e.preventDefault();
+    if (!selectedRes) return;
+    if (inputPin === selectedRes.pin) {
+      setPinVerified(true);
+      setPinError('');
+    } else {
+      setPinError('PIN 번호가 일치하지 않습니다.');
     }
   };
 
   const handleDelete = async () => {
-    if (!selectedRes) return;
-    if (deletePin !== selectedRes.pin) {
-      setDeleteError('PIN 번호가 일치하지 않습니다.');
-      return;
-    }
+    if (!selectedRes || !pinVerified) return;
 
     try {
       if (hasFirebase && db) {
@@ -333,10 +388,11 @@ export default function App() {
       const notice = buildNoticeText('취소', selectedRes);
       await handleCopyText(notice);
       setSelectedRes(null);
-      setDeletePin('');
-      setDeleteError('');
+      setInputPin('');
+      setPinVerified(false);
+      setPinError('');
     } catch {
-      setDeleteError('삭제 중 오류가 발생했습니다.');
+      setPinError('삭제 중 오류가 발생했습니다.');
     }
   };
 
@@ -501,8 +557,9 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setSelectedRes(item);
-                            setDeletePin('');
-                            setDeleteError('');
+                            setInputPin('');
+                            setPinVerified(false);
+                            setPinError('');
                           }}
                           style={{ top, height }}
                           className={`absolute left-0.5 right-0.5 rounded-lg border-l-[3px] px-1 py-1 text-left overflow-hidden shadow-xs hover:brightness-95 transition ${c.bg} ${c.border} ${c.text}`}
@@ -531,11 +588,11 @@ export default function App() {
               <div className="text-xs leading-snug truncate">
                 <span className="font-bold text-pink-300">{lastCreated.teamName}</span>{' '}
                 {formatShortDate(lastCreated.date)} {formatHour(lastCreated.startTime)}~
-                {formatHour(lastCreated.endTime)} 예약됨
+                {formatHour(lastCreated.endTime)}
               </div>
               <div className="flex items-center gap-1 shrink-0">
                 <button
-                  onClick={() => handleCopyText(buildNoticeText('추가', lastCreated))}
+                  onClick={() => handleCopyText(buildNoticeText('일정', lastCreated))}
                   className="px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-500 text-xs font-semibold flex items-center gap-1"
                 >
                   <Copy className="w-3.5 h-3.5" />
@@ -569,13 +626,19 @@ export default function App() {
           </div>
         )}
 
+        {/* 예약 등록 / 수정 모달 */}
         {isAddOpen && (
           <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4">
             <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-xl max-h-[90vh] overflow-y-auto">
               <div className="flex items-center justify-between mb-4">
-                <h2 className="text-base font-bold text-slate-900">합주 예약하기</h2>
+                <h2 className="text-base font-bold text-slate-900">
+                  {editingId ? '합주 일정 수정하기' : '합주 예약하기'}
+                </h2>
                 <button
-                  onClick={() => setIsAddOpen(false)}
+                  onClick={() => {
+                    setIsAddOpen(false);
+                    setEditingId(null);
+                  }}
                   className="p-1.5 rounded-full hover:bg-slate-100 text-slate-500"
                 >
                   <X className="w-5 h-5" />
@@ -606,7 +669,7 @@ export default function App() {
                       onChange={(e) => setFormStart(Number(e.target.value))}
                       className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-pink-500"
                     >
-                      {Array.from({ length: 15 }, (_, i) => i + 9).map((h) => (
+                      {START_TIME_OPTIONS.map((h) => (
                         <option key={h} value={h}>
                           {formatHour(h)}
                         </option>
@@ -622,7 +685,7 @@ export default function App() {
                       onChange={(e) => setFormEnd(Number(e.target.value))}
                       className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-pink-500"
                     >
-                      {Array.from({ length: 15 }, (_, i) => i + 10).map((h) => (
+                      {END_TIME_OPTIONS.map((h) => (
                         <option key={h} value={h}>
                           {formatHour(h)}
                         </option>
@@ -679,7 +742,7 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    취소용 PIN 번호 (숫자 4자리)
+                    수정/취소용 PIN 번호 (숫자 4자리)
                   </label>
                   <input
                     type="password"
@@ -703,13 +766,14 @@ export default function App() {
                   type="submit"
                   className="w-full py-3 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-sm font-bold transition"
                 >
-                  예약 등록하기
+                  {editingId ? '수정 완료하기' : '예약 등록하기'}
                 </button>
               </form>
             </div>
           </div>
         )}
 
+        {/* 상세 정보 모달 */}
         {selectedRes && (
           <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4">
             <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-xl">
@@ -744,32 +808,58 @@ export default function App() {
               </button>
 
               <div className="border-t border-slate-100 pt-4">
-                <label className="flex items-center gap-1 text-xs font-semibold text-slate-600 mb-2">
-                  <Lock className="w-3.5 h-3.5" />
-                  예약 취소 (PIN 4자리 입력)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={4}
-                    value={deletePin}
-                    onChange={(e) => {
-                      setDeletePin(e.target.value.replace(/\D/g, ''));
-                      setDeleteError('');
-                    }}
-                    className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-sm tracking-widest focus:outline-none focus:ring-2 focus:ring-rose-500"
-                  />
-                  <button
-                    onClick={handleDelete}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 transition"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    취소
-                  </button>
-                </div>
-                {deleteError && (
-                  <p className="text-xs text-rose-600 mt-1.5">{deleteError}</p>
+                {!pinVerified ? (
+                  <form onSubmit={handleVerifyPin}>
+                    <label className="flex items-center gap-1 text-xs font-semibold text-slate-600 mb-2">
+                      <Lock className="w-3.5 h-3.5" />
+                      일정 관리 (PIN 4자리 입력)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={inputPin}
+                        onChange={(e) => {
+                          setInputPin(e.target.value.replace(/\D/g, ''));
+                          setPinError('');
+                        }}
+                        className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-sm tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
+                      />
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
+                      >
+                        확인
+                      </button>
+                    </div>
+                    {pinError && (
+                      <p className="text-xs text-rose-600 mt-1.5">{pinError}</p>
+                    )}
+                  </form>
+                ) : (
+                  <div>
+                    <div className="flex items-center gap-1 text-xs font-semibold text-emerald-600 mb-2.5">
+                      <Check className="w-3.5 h-3.5" />
+                      PIN 인증 완료! 일정을 수정하거나 취소할 수 있습니다.
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => openEditModal(selectedRes)}
+                        className="py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        수정하기
+                      </button>
+                      <button
+                        onClick={handleDelete}
+                        className="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        취소하기
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
